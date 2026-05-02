@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-05-02
+
+### Added
+- `update-outcome` command — append a follow-up record copying latest matching `(issue_number, issue_repo)` record's fields, overriding `outcome` + `outcome_ts`. Append-only — original `in_review` record stays for audit. Returns exit 1 if no matching record (called before `record`). Auto-mirrors to global jsonl unless `--no-global`.
+- `backfill` command — one-shot seed from past GitHub verify-comment history. Uses `gh` CLI under the hood (avoids reimplementing GitHub auth + URLSession + rate-limit handling). Idempotent — skips issues already in jsonl. Reports `backfilled` / `skipped_existing` / `skipped_no_verify` / `skipped_unparseable` counts. Supports `--since YYYY-MM-DD` filter and `--dry-run` for preview.
+- `BackfillParser` — extracts `(blocking, medium, low, followups_spawned)` counts from IDD verify comment markdown. Handles both PR-mode (`## Verify Report — PR #PPP`) and issue-mode (`## Verify: #NNN`) headers. Skips non-verify comments by header heuristic.
+- `BackfillParser.inferAgent(branchName:)` — convention-based agent identification: `codex/*` or `*-codex-*` branches → `codex-gpt-5.5-xhigh`; other → `claude-opus-4.7` default.
+- Unit tests for BackfillParser covering: non-verify comment returns nil, PR mode parses correctly (P1/P2/P3 + Follow-up Action column), issue mode parses correctly, agent inference for branch prefixes.
+
+### Changed
+- IDDRoute CLI version bumped 0.2.0 → 0.3.0.
+- Added `UpdateOutcome` + `Backfill` to top-level subcommand list.
+
+### Notes
+- Backfill assumes default complexity = Simple (parser sees only verify comment, doesn't fetch diagnosis comment for Complexity tier). Pass `--default-complexity Plan` if your repo's history is mostly Plan-tier.
+- Backfill assumes `round_trips=1` for all backfilled records — heuristic since deriving round trips requires correlating verify comments with implement commits, deferred.
+
 ## [0.2.0] - 2026-05-02
 
 ### Added
