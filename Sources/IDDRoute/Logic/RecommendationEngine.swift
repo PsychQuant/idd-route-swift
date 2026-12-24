@@ -7,9 +7,13 @@ import Foundation
 ///   1. Filter past decisions matching (complexity, scope_class)
 ///   2. Apply exponential decay: weight = 0.5 ^ (age_days / half_life)
 ///   3. Group by agent (or family if !strict_version)
-///   4. For each candidate with >= min_data_points: score = merge_rate / (avg_rt × (1 + avg_blocking))
+///   4. For each candidate with >= min_data_points and at least one finalized
+///      outcome: score = merge_rate / (avg_rt × (1 + avg_blocking)), where
+///      merge_rate counts finalized outcomes only (`in_review` has no outcome
+///      yet, so it is neither a merge nor a failure)
 ///   5. Pick best, compute confidence = best_score / sum_scores
-///   6. If no candidate has enough data → fall back to static heuristic
+///   6. If no candidate has a score, or every score is 0 (sum_scores <= 0, so
+///      step 5 would divide by zero), fall back to static heuristic
 public struct RecommendationEngine: Sendable {
     public let decayHalfLifeDays: Int
     public let minDataPoints: Int
@@ -62,6 +66,9 @@ public struct RecommendationEngine: Sendable {
         // 4. Score each candidate
         var perAgent: [AgentStats] = []
         var scores: [String: Double] = [:]
+        // Set when a candidate has enough records but none of them is
+        // finalized yet, so the fallback below is not a cold start.
+        var hasPendingOnlyCandidate = false
 
         for candidate in candidates {
             let key = agentKey(candidate)
@@ -77,13 +84,32 @@ public struct RecommendationEngine: Sendable {
                 continue
             }
 
+            // Merge rate is measured over finalized outcomes only. A record
+            // that is still `in_review` has no outcome yet; counting it as
+            // "not merged" would also pull down the rate of merged work, because
+            // `update-outcome` appends the finalized copy and keeps the
+            // original `in_review` row. A candidate with no finalized outcome
+            // has no merge-rate data (#1).
+            let finalized = history.filter { $0.decision.outcome != .inReview }
+            let finalizedWeight = finalized.map(\.weight).reduce(0, +)
+            guard finalizedWeight > 0 else {
+                hasPendingOnlyCandidate = true
+                perAgent.append(AgentStats(
+                    agent: candidate,
+                    n: history.count,
+                    roundTrips: nil, blocking: nil, mergeRate: nil, score: nil,
+                    status: .insufficientData
+                ))
+                continue
+            }
+
             let totalWeight = history.map(\.weight).reduce(0, +)
             let avgRT = history.map { $0.weight * Double($0.decision.roundTrips) }.reduce(0, +) / totalWeight
             let avgBlocking = history.map { $0.weight * Double($0.decision.verifyBlocking) }.reduce(0, +) / totalWeight
-            let mergeRate = history
+            let mergeRate = finalized
                 .filter { $0.decision.outcome == .merged }
                 .map(\.weight)
-                .reduce(0, +) / totalWeight
+                .reduce(0, +) / finalizedWeight
 
             // Lower round trips × lower blocking × higher merge rate = better.
             // Tiny epsilon prevents div-by-zero when avgRT == 0 (impossible
@@ -104,13 +130,31 @@ public struct RecommendationEngine: Sendable {
             ))
         }
 
-        // 5. Cold start → static heuristic
-        if scores.isEmpty {
+        // 5. Cold start, or no score above 0 → static heuristic.
+        // With every score at 0 the ranking has nothing to go on and
+        // `best / totalScore` would be 0 / 0 = NaN, which JSONEncoder refuses
+        // to encode (#1).
+        let totalScore = scores.values.reduce(0, +)
+        if scores.isEmpty || !(totalScore > 0) {
+            let fallbackReason: String
+            let prefix: String
+            if !scores.isEmpty {
+                fallbackReason = "no merged outcome"
+                prefix = "No scored candidate has a merged outcome in this bucket, so every score is 0. "
+            } else if hasPendingOnlyCandidate {
+                fallbackReason = "no finalized outcome"
+                prefix = "Every candidate with enough records is still in_review, so none has a merge rate yet. "
+            } else {
+                fallbackReason = "cold start"
+                prefix = ""
+            }
             let pick = StaticHeuristic.pick(
                 from: candidates,
                 complexity: complexity,
-                signals: signals
+                signals: signals,
+                fallbackReason: fallbackReason
             )
+            let reasoning = prefix + pick.reasoning
             return Recommendation(
                 recommended: pick.recommended,
                 confidence: 0.5,  // not data-derived; mark as low-confidence
@@ -119,13 +163,12 @@ public struct RecommendationEngine: Sendable {
                 expected: nil,
                 candidates: perAgent,
                 fallbackUsed: true,
-                reasoning: pick.reasoning
+                reasoning: reasoning
             )
         }
 
         // 6. Pick best
         let best = scores.max(by: { $0.value < $1.value })!
-        let totalScore = scores.values.reduce(0, +)
         let confidence = best.value / totalScore
         let bestStats = perAgent.first { $0.agent == best.key }!
 

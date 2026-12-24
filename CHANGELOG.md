@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `recommend` no longer fails with `EncodingError.invalidValue: nan` (path `confidence`) when no scored candidate has a merged outcome, for example when every record in a candidate's bucket is still `in_review` (#1). `RecommendationEngine` now falls back to the static heuristic (confidence 0.5, `fallback_used: true`, exit code 3) whenever the score total is not above 0, instead of dividing by it. The reasoning then says why (no scored candidate has a merged outcome, or every candidate with enough records is still `in_review`) instead of calling it a cold start.
+
+### Changed
+- Merge rate counts finalized outcomes only (`merged` / `abandoned` / `reverted`); `in_review` records are left out of it. A candidate whose bucket has enough records but no finalized outcome is reported as `insufficient_data` with no merge rate, rather than as a 0% merge rate. Average round trips and blocking findings still use every record. Because `update-outcome` keeps the original `in_review` row next to the finalized copy, each merged issue previously also counted once as not merged, pulling its candidate's merge rate down to roughly half. `min_data_points` still counts every record, finalized or not, so a candidate with 1 `merged` and 10 `in_review` records now reaches scoring with a 100% merge rate. The `stats` command's merge-rate columns still divide by all records.
+- `StaticHeuristic.pick` takes an optional `fallbackReason` (default `"cold start"`), shown in the reasoning as `Static heuristic (<reason>):`.
+
 ## [0.3.0] - 2026-05-02
 
 ### Added

@@ -59,10 +59,14 @@ public enum StaticHeuristic {
     ///    candidate from the input order
     /// 3. If no candidate from the winning family is available, pick the
     ///    first candidate (caller's preferred default)
+    ///
+    /// `fallbackReason` names why the rubric is used; it appears in the
+    /// reasoning as "Static heuristic (<reason>): …".
     public static func pick(
         from candidates: [String],
         complexity: Complexity,
-        signals: [String]
+        signals: [String],
+        fallbackReason: String = "cold start"
     ) -> (recommended: String, reasoning: String, score: Score) {
         let s = score(complexity: complexity, signals: signals)
         let wantCodex = s.codex >= s.claude  // tie → codex (cheaper default)
@@ -75,7 +79,7 @@ public enum StaticHeuristic {
         }
 
         let pick = preferred ?? candidates.first ?? "unknown"
-        let reasoning = "Static heuristic (cold start): codex score \(s.codex) vs claude score \(s.claude) → "
+        let reasoning = "Static heuristic (\(fallbackReason)): codex score \(s.codex) vs claude score \(s.claude) → "
             + (wantCodex ? "Codex family" : "Claude family")
             + " preferred. Picked first matching candidate from input list."
         return (pick, reasoning, s)
