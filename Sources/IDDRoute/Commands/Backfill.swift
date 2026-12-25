@@ -95,7 +95,7 @@ extension IDDRoute {
                 }
 
                 // Try to infer agent + branch name from associated PR (if any)
-                var agent = "claude-opus-4.7"
+                var agent = BackfillParser.inferAgent(branchName: nil)
                 let prSearch = try? runGH(args: [
                     "pr", "list", "--repo", repo, "--state", "all",
                     "--search", "in:body \"#\(number)\"",

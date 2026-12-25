@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `backfill` no longer writes a model it does not know (PsychQuant/issue-driven-development#950). A branch name does not say which Claude model did the work, so those records get the agent `claude` instead of `claude-opus-4.7`. Codex branches get `codex-xhigh`, the name the plugins use, instead of `codex-gpt-5.5-xhigh`. Records already written are not changed.
+
 ## [0.3.0] - 2026-05-02
 
 ### Added
