@@ -384,6 +384,252 @@ final class RecommendationEngineTests: XCTestCase {
         XCTAssertNoThrow(try RoutingDecision.jsonEncoder.encode(rec))
     }
 
+    // MARK: - Verify report on PR #2 (issue #1)
+
+    /// `min_data_points` counted `in_review` records, while the merge rate
+    /// is computed from finalized records only, so one `merged` record next
+    /// to ten `in_review` ones was scored as a 100% merge rate and beat a
+    /// candidate with 20 finalized outcomes.
+    func testMinDataPointsCountsFinalizedRecordsOnly() throws {
+        let now = Date()
+        let engine = RecommendationEngine(minDataPoints: 5, now: now)
+
+        let decisions = [makeDecision(
+            ts: now, agent: "codex",
+            complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+            outcome: .merged
+        )] + (0..<10).map { _ in
+            makeDecision(
+                ts: now, agent: "codex",
+                complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                outcome: .inReview
+            )
+        } + (0..<19).map { _ in
+            makeDecision(
+                ts: now, agent: "claude-opus-5-5",
+                complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                outcome: .merged
+            )
+        } + [makeDecision(
+            ts: now, agent: "claude-opus-5-5",
+            complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+            outcome: .abandoned
+        )]
+
+        let rec = engine.recommend(
+            candidates: ["codex", "claude-opus-5-5"],
+            complexity: .simple,
+            scopeLOCEstimate: 50,
+            signals: [],
+            decisions: decisions
+        )
+
+        XCTAssertFalse(rec.fallbackUsed)
+        XCTAssertEqual(rec.recommended, "claude-opus-5-5")
+        let codexStat = try XCTUnwrap(rec.candidates.first { $0.agent == "codex" })
+        XCTAssertEqual(codexStat.status, .insufficientData)
+        XCTAssertEqual(codexStat.n, 11)
+        XCTAssertNil(codexStat.mergeRate)
+        XCTAssertTrue(rec.reasoning.contains("(20 finalized)"), rec.reasoning)
+    }
+
+    /// The reasoning must say how many of the records behind the merge rate
+    /// are finalized; "10 prior decisions with 100% merge rate" hid that
+    /// only 6 of them had an outcome.
+    func testReasoningStatesFinalizedCount() {
+        let now = Date()
+        let engine = RecommendationEngine(minDataPoints: 5, now: now)
+
+        let decisions = (0..<6).map { _ in
+            makeDecision(
+                ts: now, agent: "codex",
+                complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                outcome: .merged
+            )
+        } + (0..<4).map { _ in
+            makeDecision(
+                ts: now, agent: "codex",
+                complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                outcome: .inReview
+            )
+        }
+
+        let rec = engine.recommend(
+            candidates: ["codex"],
+            complexity: .simple,
+            scopeLOCEstimate: 50,
+            signals: [],
+            decisions: decisions
+        )
+
+        XCTAssertFalse(rec.fallbackUsed)
+        XCTAssertTrue(
+            rec.reasoning.hasPrefix("codex has 10 prior similar-bucket decisions (6 finalized)"),
+            rec.reasoning
+        )
+    }
+
+    /// Tied scores went to whichever candidate `Dictionary` iterated first,
+    /// which changes from run to run. `--candidates` says order matters for
+    /// ties: the first top score in input order wins.
+    func testTiesPickFirstCandidateInInputOrder() {
+        let now = Date()
+        let engine = RecommendationEngine(minDataPoints: 5, now: now)
+        let agents = ["codex", "claude-opus-5-5", "gemini-pro"]
+
+        var decisions: [RoutingDecision] = []
+        for agent in agents {
+            decisions += (0..<5).map { _ in
+                makeDecision(
+                    ts: now, agent: agent,
+                    complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                    outcome: .merged
+                )
+            }
+            decisions += (0..<5).map { _ in
+                makeDecision(
+                    ts: now, agent: agent,
+                    complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                    outcome: .inReview
+                )
+            }
+        }
+
+        let orders = [
+            [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
+        ].map { $0.map { agents[$0] } }
+        for candidates in orders {
+            let rec = engine.recommend(
+                candidates: candidates,
+                complexity: .simple,
+                scopeLOCEstimate: 50,
+                signals: [],
+                decisions: decisions
+            )
+            XCTAssertFalse(rec.fallbackUsed)
+            XCTAssertEqual(rec.recommended, candidates[0], "candidates \(candidates)")
+        }
+    }
+
+    /// A record far in the future made its decay weight infinite, and
+    /// `inf / inf` turned the confidence into NaN, which `JSONEncoder`
+    /// refuses, so `recommend` failed for every candidate.
+    func testFutureTimestampDoesNotMakeConfidenceNaN() throws {
+        let now = Date(timeIntervalSince1970: 1_780_000_000)  // 2026
+        let engine = RecommendationEngine(minDataPoints: 5, now: now)
+
+        let future = try XCTUnwrap(ISO8601DateFormatter().date(from: "2150-01-01T00:00:00Z"))
+        let decisions = (0..<5).map { _ in
+            makeDecision(
+                ts: now, agent: "codex",
+                complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                outcome: .merged
+            )
+        } + [makeDecision(
+            ts: future, agent: "codex",
+            complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+            outcome: .merged
+        )]
+
+        let rec = engine.recommend(
+            candidates: ["codex"],
+            complexity: .simple,
+            scopeLOCEstimate: 50,
+            signals: [],
+            decisions: decisions
+        )
+
+        XCTAssertTrue(rec.confidence.isFinite, "confidence must never be NaN")
+        XCTAssertFalse(rec.fallbackUsed)
+        XCTAssertEqual(rec.confidence, 1.0, accuracy: 1e-9)
+        XCTAssertNoThrow(try RoutingDecision.jsonEncoder.encode(rec))
+    }
+
+    /// A half-life of 0 made every weight `pow(0.5, 0 / 0)` = NaN. The CLI
+    /// rejects it; the engine must not produce NaN either.
+    func testZeroHalfLifeDoesNotMakeWeightsNaN() throws {
+        let now = Date()
+        let engine = RecommendationEngine(decayHalfLifeDays: 0, minDataPoints: 5, now: now)
+
+        let decisions = (0..<5).map { _ in
+            makeDecision(
+                ts: now, agent: "codex",
+                complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                outcome: .merged
+            )
+        }
+
+        let rec = engine.recommend(
+            candidates: ["codex"],
+            complexity: .simple,
+            scopeLOCEstimate: 50,
+            signals: [],
+            decisions: decisions
+        )
+
+        XCTAssertFalse(rec.fallbackUsed, rec.reasoning)
+        XCTAssertFalse(rec.reasoning.contains("in_review"), rec.reasoning)
+        XCTAssertTrue(rec.confidence.isFinite)
+        XCTAssertNoThrow(try RoutingDecision.jsonEncoder.encode(rec))
+    }
+
+    /// Finalized records so old that their weight underflows to 0 are not
+    /// `in_review`; the reasoning said they were.
+    func testDecayedFinalizedRecordsAreNotCalledInReview() throws {
+        let now = Date()
+        let engine = RecommendationEngine(decayHalfLifeDays: 30, minDataPoints: 5, now: now)
+
+        let decisions = (0..<6).map { _ in
+            makeDecision(
+                ts: now.addingTimeInterval(-200 * 365 * 86_400),  // 200 years old
+                agent: "codex",
+                complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                outcome: .merged
+            )
+        }
+
+        let rec = engine.recommend(
+            candidates: ["codex"],
+            complexity: .simple,
+            scopeLOCEstimate: 50,
+            signals: [],
+            decisions: decisions
+        )
+
+        XCTAssertTrue(rec.fallbackUsed)
+        XCTAssertTrue(rec.confidence.isFinite)
+        XCTAssertFalse(rec.reasoning.contains("in_review"), rec.reasoning)
+        XCTAssertFalse(rec.reasoning.contains("cold start"), rec.reasoning)
+        XCTAssertTrue(rec.reasoning.contains("decayed to weight 0"), rec.reasoning)
+        XCTAssertNoThrow(try RoutingDecision.jsonEncoder.encode(rec))
+    }
+
+    /// No records and `--min-data-points 0` is a cold start, not
+    /// "still in_review".
+    func testNoRecordsWithMinDataPointsZeroIsColdStart() {
+        let engine = RecommendationEngine(minDataPoints: 0)
+        let rec = engine.recommend(
+            candidates: ["codex", "claude-opus-5-5"],
+            complexity: .simple,
+            scopeLOCEstimate: 50,
+            signals: [],
+            decisions: []
+        )
+
+        XCTAssertTrue(rec.fallbackUsed)
+        XCTAssertTrue(rec.reasoning.hasPrefix("Static heuristic (cold start):"), rec.reasoning)
+    }
+
+    func testFutureTimestampWeighsAsNew() {
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let w = ExponentialDecay.weight(
+            for: now.addingTimeInterval(120 * 365 * 86_400),
+            now: now,
+            halfLifeDays: 30
+        )
+        XCTAssertEqual(w, 1.0)
+    }
+
     // MARK: - Helper
 
     private func makeDecision(

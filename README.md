@@ -11,7 +11,7 @@ Given a new GitHub issue diagnosed by `idd-diagnose`, recommends the best agent 
 
 The caller passes the candidates; the `issue-driven-dev` plugin takes them from the recorded agents.
 
-Recommendation is based on **observed track record** per `(agent, complexity, scope_class)` bucket with exponential decay (recent decisions weight more). Falls back to a static heuristic rubric when fewer than 5 data points exist for a bucket (cold start).
+Recommendation is based on **observed track record** per `(agent, complexity, scope_class)` bucket with exponential decay (recent decisions weight more). Merge rates count finalized outcomes only (`merged` / `abandoned` / `reverted`), and a candidate is scored only once it has at least 5 finalized outcomes in the bucket (`--min-data-points`); `in_review` records do not count toward that. `recommend` falls back to a static heuristic rubric when no candidate can be scored (no records at all, which is a cold start, or too few finalized outcomes) or when every score is 0 (no merged outcome). With `--global-stats-file`, a per-repo fallback is tried again against the global mirror.
 
 The CLI is invoked from inside the `issue-driven-dev` plugin's skills:
 

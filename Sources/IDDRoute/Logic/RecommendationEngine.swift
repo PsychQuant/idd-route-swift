@@ -7,11 +7,12 @@ import Foundation
 ///   1. Filter past decisions matching (complexity, scope_class)
 ///   2. Apply exponential decay: weight = 0.5 ^ (age_days / half_life)
 ///   3. Group by agent (or family if !strict_version)
-///   4. For each candidate with >= min_data_points and at least one finalized
-///      outcome: score = merge_rate / (avg_rt × (1 + avg_blocking)), where
-///      merge_rate counts finalized outcomes only (`in_review` has no outcome
-///      yet, so it is neither a merge nor a failure)
-///   5. Pick best, compute confidence = best_score / sum_scores
+///   4. For each candidate with >= min_data_points finalized outcomes (and
+///      at least one): score = merge_rate / (avg_rt × (1 + avg_blocking)),
+///      where merge_rate counts finalized outcomes only (`in_review` has no
+///      outcome yet, so it is neither a merge nor a failure)
+///   5. Pick best (ties: first in candidate order), compute
+///      confidence = best_score / sum_scores
 ///   6. If no candidate has a score, or every score is 0 (sum_scores <= 0, so
 ///      step 5 would divide by zero), fall back to static heuristic
 public struct RecommendationEngine: Sendable {
@@ -66,15 +67,42 @@ public struct RecommendationEngine: Sendable {
         // 4. Score each candidate
         var perAgent: [AgentStats] = []
         var scores: [String: Double] = [:]
-        // Set when a candidate has enough records but none of them is
-        // finalized yet, so the fallback below is not a cold start.
-        var hasPendingOnlyCandidate = false
+        var finalizedCounts: [String: Int] = [:]
+        // What the candidates' records hold, for the fallback reasoning
+        // below. Counted once per agent key: two candidates of one family
+        // share the same records.
+        var countedKeys: Set<String> = []
+        var seenCount = 0
+        var finalizedCount = 0
+        var inReviewCount = 0
+        // Candidates whose finalized records all decayed to weight 0.
+        var decayedCandidates: [String] = []
+        // At least one finalized record is needed whatever min_data_points
+        // says: the merge rate divides by the finalized records.
+        let minFinalized = max(minDataPoints, 1)
 
         for candidate in candidates {
             let key = agentKey(candidate)
             let history = byAgent[key] ?? []
 
-            if history.count < minDataPoints {
+            // Merge rate is measured over finalized outcomes only. A record
+            // that is still `in_review` has no outcome yet; counting it as
+            // "not merged" would also pull down the rate of merged work, because
+            // `update-outcome` appends the finalized copy and keeps the
+            // original `in_review` row. A candidate with no finalized outcome
+            // has no merge-rate data (#1).
+            let finalized = history.filter { $0.decision.outcome != .inReview }
+            if countedKeys.insert(key).inserted {
+                seenCount += history.count
+                finalizedCount += finalized.count
+                inReviewCount += history.count - finalized.count
+            }
+
+            // min_data_points counts finalized records only, the sample the
+            // merge rate is computed from; counting `in_review` records let
+            // 1 merged + 10 in_review pass as 11 data points with a 100%
+            // merge rate (#1).
+            if finalized.count < minFinalized {
                 perAgent.append(AgentStats(
                     agent: candidate,
                     n: history.count,
@@ -84,16 +112,11 @@ public struct RecommendationEngine: Sendable {
                 continue
             }
 
-            // Merge rate is measured over finalized outcomes only. A record
-            // that is still `in_review` has no outcome yet; counting it as
-            // "not merged" would also pull down the rate of merged work, because
-            // `update-outcome` appends the finalized copy and keeps the
-            // original `in_review` row. A candidate with no finalized outcome
-            // has no merge-rate data (#1).
-            let finalized = history.filter { $0.decision.outcome != .inReview }
             let finalizedWeight = finalized.map(\.weight).reduce(0, +)
             guard finalizedWeight > 0 else {
-                hasPendingOnlyCandidate = true
+                // Enough finalized records, but so old that every weight
+                // underflowed to 0: there is no merge rate to compute.
+                decayedCandidates.append(candidate)
                 perAgent.append(AgentStats(
                     agent: candidate,
                     n: history.count,
@@ -118,6 +141,7 @@ public struct RecommendationEngine: Sendable {
             let denom = max(avgRT * (1 + avgBlocking), 0.0001)
             let score = mergeRate / denom
             scores[candidate] = score
+            finalizedCounts[candidate] = finalized.count
 
             perAgent.append(AgentStats(
                 agent: candidate,
@@ -141,12 +165,29 @@ public struct RecommendationEngine: Sendable {
             if !scores.isEmpty {
                 fallbackReason = "no merged outcome"
                 prefix = "No scored candidate has a merged outcome in this bucket, so every score is 0. "
-            } else if hasPendingOnlyCandidate {
-                fallbackReason = "no finalized outcome"
-                prefix = "Every candidate with enough records is still in_review, so none has a merge rate yet. "
-            } else {
+            } else if seenCount == 0 {
                 fallbackReason = "cold start"
                 prefix = ""
+            } else {
+                // There are records, so this is not a cold start: say what
+                // they hold.
+                if finalizedCount == 0 {
+                    fallbackReason = "no finalized outcome"
+                } else if !decayedCandidates.isEmpty {
+                    fallbackReason = "finalized outcomes decayed"
+                } else {
+                    fallbackReason = "too few finalized outcomes"
+                }
+                var text = "No candidate could be scored in this bucket: "
+                    + "\(seenCount) record\(seenCount == 1 ? "" : "s") seen, \(finalizedCount) finalized"
+                if inReviewCount > 0 {
+                    text += ", \(inReviewCount) still in_review"
+                }
+                text += "; scoring needs at least \(minFinalized) finalized record\(minFinalized == 1 ? "" : "s") per candidate"
+                if !decayedCandidates.isEmpty {
+                    text += ", and the finalized records of \(decayedCandidates.joined(separator: ", ")) have decayed to weight 0"
+                }
+                prefix = text + ". "
             }
             let pick = StaticHeuristic.pick(
                 from: candidates,
@@ -167,10 +208,20 @@ public struct RecommendationEngine: Sendable {
             )
         }
 
-        // 6. Pick best
-        let best = scores.max(by: { $0.value < $1.value })!
+        // 6. Pick best. Ties go to the first candidate in input order
+        // (`--candidates` says order matters for ties); `Dictionary` order
+        // changes from run to run (#1).
+        var top: (key: String, value: Double)?
+        for candidate in candidates {
+            guard let score = scores[candidate] else { continue }
+            if top == nil || score > top!.value {
+                top = (candidate, score)
+            }
+        }
+        let best = top!  // scores is not empty here
         let confidence = best.value / totalScore
         let bestStats = perAgent.first { $0.agent == best.key }!
+        let bestFinalized = finalizedCounts[best.key] ?? 0
 
         return Recommendation(
             recommended: best.key,
@@ -184,7 +235,7 @@ public struct RecommendationEngine: Sendable {
             ),
             candidates: perAgent,
             fallbackUsed: false,
-            reasoning: "\(best.key) has \(bestStats.n) prior similar-bucket decisions with \(Int((bestStats.mergeRate ?? 0) * 100))% merge rate and \(String(format: "%.1f", bestStats.roundTrips ?? 0)) avg round trips, dominating score function (score=\(String(format: "%.3f", best.value)))."
+            reasoning: "\(best.key) has \(bestStats.n) prior similar-bucket decisions (\(bestFinalized) finalized) with \(Int((bestStats.mergeRate ?? 0) * 100))% merge rate over the finalized ones and \(String(format: "%.1f", bestStats.roundTrips ?? 0)) avg round trips, dominating score function (score=\(String(format: "%.3f", best.value)))."
         )
     }
 

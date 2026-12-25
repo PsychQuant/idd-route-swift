@@ -63,12 +63,22 @@ public struct JSONLStore: Sendable {
             return LoadResult(decisions: [], warnings: [])
         }
 
-        let raw = try String(contentsOf: url, encoding: .utf8)
+        // Split the bytes, then decode each line on its own: a line that is
+        // not valid UTF-8 is one malformed line (a warning), not a reason to
+        // reject the whole file. Splitting on the 0x0A byte also handles CRLF
+        // files; split as text, "\r\n" is a single `Character` and the whole
+        // file was one line (#1).
+        let raw = try Data(contentsOf: url)
         var decisions: [RoutingDecision] = []
         var warnings: [String] = []
 
-        for (i, rawLine) in raw.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        for (i, rawLine) in raw.split(separator: 0x0A, omittingEmptySubsequences: false).enumerated() {
+            guard let text = String(data: Data(rawLine), encoding: .utf8) else {
+                warnings.append("line \(i + 1): not valid UTF-8")
+                continue
+            }
+            // Also drops the "\r" of a CRLF line end.
+            let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
             do {
                 let d = try RoutingDecision.jsonDecoder.decode(

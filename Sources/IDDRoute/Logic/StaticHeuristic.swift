@@ -1,7 +1,9 @@
 import Foundation
 
-/// Cold-start fallback rubric. Used when the data store has fewer than
-/// `min_data_points` matching records for a candidate.
+/// Fallback rubric. `RecommendationEngine` uses it when no candidate can be
+/// scored, because no candidate has `min_data_points` finalized outcomes in
+/// the bucket (no records at all is a cold start; `in_review` records do not
+/// count), or when every score is 0 (no merged outcome).
 ///
 /// Score per signal (additive). Tie → first candidate wins (caller orders
 /// list with preferred default first; convention: Codex first because
