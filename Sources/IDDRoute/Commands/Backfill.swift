@@ -148,18 +148,9 @@ extension IDDRoute {
         // MARK: - GH helper
 
         private func runGH(args: [String]) throws -> Any {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            proc.arguments = ["gh"] + args
-            let pipe = Pipe()
-            proc.standardOutput = pipe
-            proc.standardError = FileHandle.standardError
-            try proc.run()
-            proc.waitUntilExit()
-
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            guard proc.terminationStatus == 0 else {
-                FileHandle.standardError.write(Data("gh \(args.joined(separator: " ")) failed (exit \(proc.terminationStatus))\n".utf8))
+            let (data, status) = try CommandOutput.of(["gh"] + args)
+            guard status == 0 else {
+                FileHandle.standardError.write(Data("gh \(args.joined(separator: " ")) failed (exit \(status))\n".utf8))
                 throw ExitCode(1)
             }
             // Try JSON parse; fall back to string
