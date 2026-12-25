@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Merge rate counts finalized outcomes only (`merged` / `abandoned` / `reverted`); `in_review` records are left out of it. A candidate whose bucket has enough records but no finalized outcome is reported as `insufficient_data` with no merge rate, rather than as a 0% merge rate. Average round trips and blocking findings still use every record. Because `update-outcome` keeps the original `in_review` row next to the finalized copy, each merged issue previously also counted once as not merged, pulling its candidate's merge rate down to roughly half. `min_data_points` still counts every record, finalized or not, so a candidate with 1 `merged` and 10 `in_review` records now reaches scoring with a 100% merge rate. The `stats` command's merge-rate columns still divide by all records.
 - `StaticHeuristic.pick` takes an optional `fallbackReason` (default `"cold start"`), shown in the reasoning as `Static heuristic (<reason>):`.
+- `backfill` no longer writes a model it does not know (PsychQuant/issue-driven-development#950). A branch name does not say which Claude model did the work, so those records get the agent `claude` instead of `claude-opus-4.7`. Codex branches get `codex-xhigh`, the name the plugins use, instead of `codex-gpt-5.5-xhigh`. Records already written are not changed.
 
 ## [0.3.0] - 2026-05-02
 
