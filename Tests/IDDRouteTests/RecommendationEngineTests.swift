@@ -300,7 +300,7 @@ final class RecommendationEngineTests: XCTestCase {
         XCTAssertNil(rec.expected)
         // The measured stats are still reported for each candidate.
         XCTAssertEqual(rec.candidates.compactMap(\.mergeRate), [0, 0])
-        XCTAssertTrue(rec.reasoning.hasPrefix("No scored candidate has a merged outcome"), rec.reasoning)
+        XCTAssertTrue(rec.reasoning.hasPrefix("Every scored candidate has a weighted merge rate of 0"), rec.reasoning)
         XCTAssertFalse(rec.reasoning.contains("cold start"), rec.reasoning)
 
         XCTAssertNoThrow(try RoutingDecision.jsonEncoder.encode(rec))
@@ -628,6 +628,106 @@ final class RecommendationEngineTests: XCTestCase {
             halfLifeDays: 30
         )
         XCTAssertEqual(w, 1.0)
+    }
+
+    // MARK: - Verify report on PR #2, round 2 (issue #1)
+
+    /// Two candidates with the same record values score the same, but the
+    /// weighted average of round trips of 3 came out as 3 for one set of
+    /// record ages and 3 - 1 ulp for another, and the strict `>` gave the
+    /// pick to the second candidate. Scores within a relative 1e-9 are ties.
+    func testNearEqualScoresAreTiesResolvedByCandidateOrder() throws {
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let engine = RecommendationEngine(decayHalfLifeDays: 30, minDataPoints: 5, now: now)
+        let day = 86_400.0
+
+        let decisions = [0.0, 1, 2, 3, 4].map { age in
+            makeDecision(
+                ts: now.addingTimeInterval(-age * day), agent: "codex",
+                complexity: .simple, scopeLOC: 50, roundTrips: 3, blocking: 0,
+                outcome: .merged
+            )
+        } + [0.5, 2.5, 4.5, 6.5, 8.5].map { age in
+            makeDecision(
+                ts: now.addingTimeInterval(-age * day), agent: "claude-opus-5-5",
+                complexity: .simple, scopeLOC: 50, roundTrips: 3, blocking: 0,
+                outcome: .merged
+            )
+        }
+
+        for candidates in [["codex", "claude-opus-5-5"], ["claude-opus-5-5", "codex"]] {
+            let rec = engine.recommend(
+                candidates: candidates,
+                complexity: .simple,
+                scopeLOCEstimate: 50,
+                signals: [],
+                decisions: decisions
+            )
+            XCTAssertFalse(rec.fallbackUsed, rec.reasoning)
+            XCTAssertEqual(rec.recommended, candidates[0], "candidates \(candidates)")
+            let scores = rec.candidates.compactMap(\.score)
+            XCTAssertEqual(scores.count, 2)
+            XCTAssertEqual(scores[0], scores[1], accuracy: 1e-12)
+        }
+    }
+
+    /// A bucket with records, none of them for a candidate, is not a cold
+    /// start.
+    func testBucketWithOnlyOtherAgentsIsNotColdStart() {
+        let now = Date()
+        let engine = RecommendationEngine(minDataPoints: 5, now: now)
+        let decisions = (0..<10).map { _ in
+            makeDecision(
+                ts: now, agent: "gemini-pro",
+                complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                outcome: .merged
+            )
+        }
+
+        let rec = engine.recommend(
+            candidates: ["codex", "claude-opus-5-5"],
+            complexity: .simple,
+            scopeLOCEstimate: 50,
+            signals: [],
+            decisions: decisions
+        )
+
+        XCTAssertTrue(rec.fallbackUsed)
+        XCTAssertEqual(rec.nDataPoints, 10)
+        XCTAssertFalse(rec.reasoning.contains("cold start"), rec.reasoning)
+        XCTAssertTrue(rec.reasoning.contains("none of them for a candidate"), rec.reasoning)
+    }
+
+    /// Merged records whose weight decayed to 0 next to a newer `abandoned`
+    /// one give a merge rate of 0. The reasoning said there was no merged
+    /// outcome in the bucket, which the records contradict.
+    func testDecayedMergedRecordsAreNotCalledMissing() {
+        let now = Date()
+        let engine = RecommendationEngine(decayHalfLifeDays: 30, minDataPoints: 5, now: now)
+        let decisions = (0..<5).map { _ in
+            makeDecision(
+                ts: now.addingTimeInterval(-200 * 365 * 86_400),  // 200 years old
+                agent: "codex",
+                complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+                outcome: .merged
+            )
+        } + [makeDecision(
+            ts: now, agent: "codex",
+            complexity: .simple, scopeLOC: 50, roundTrips: 1, blocking: 0,
+            outcome: .abandoned
+        )]
+
+        let rec = engine.recommend(
+            candidates: ["codex"],
+            complexity: .simple,
+            scopeLOCEstimate: 50,
+            signals: [],
+            decisions: decisions
+        )
+
+        XCTAssertTrue(rec.fallbackUsed)
+        XCTAssertFalse(rec.reasoning.contains("has a merged outcome"), rec.reasoning)
+        XCTAssertTrue(rec.reasoning.contains("decayed to 0"), rec.reasoning)
     }
 
     // MARK: - Helper

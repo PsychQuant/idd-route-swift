@@ -119,6 +119,112 @@ final class RecommendCommandTests: XCTestCase {
         }
     }
 
+    // MARK: - Verify report on PR #2, round 2
+
+    /// When both runs fall back, the per-repo run is kept as soon as the
+    /// repo has any record of a candidate, whatever the global mirror holds.
+    /// Choosing by the bucket's record count replaced these per-repo records
+    /// with the global ones.
+    func testBothFallBackKeepsRepoRecordsOfACandidate() throws {
+        struct Case {
+            let name: String
+            let repo: [(String, Outcome)]
+            let global: [(String, Outcome)]
+        }
+        let cases = [
+            Case(name: "3 in_review vs 10 of another agent",
+                 repo: Array(repeating: ("codex", .inReview), count: 3),
+                 global: Array(repeating: ("gemini-pro", .merged), count: 10)),
+            Case(name: "5 abandoned vs 6 in_review",
+                 repo: Array(repeating: ("codex", .abandoned), count: 5),
+                 global: Array(repeating: ("codex", .inReview), count: 6)),
+            Case(name: "4 merged vs 6 in_review",
+                 repo: Array(repeating: ("codex", .merged), count: 4),
+                 global: Array(repeating: ("codex", .inReview), count: 6)),
+        ]
+
+        for c in cases {
+            let perRepo = tmp.appendingPathComponent("repo-\(UUID().uuidString).jsonl")
+            let global = tmp.appendingPathComponent("global-\(UUID().uuidString).jsonl")
+            for (i, r) in c.repo.enumerated() {
+                try JSONLStore(url: perRepo).append(makeDecision(issueNumber: i, agent: r.0, outcome: r.1))
+            }
+            for (i, r) in c.global.enumerated() {
+                try JSONLStore(url: global).append(makeDecision(issueNumber: 100 + i, agent: r.0, outcome: r.1))
+            }
+
+            let cmd = try IDDRoute.Recommend.parse([
+                "--stats-file", perRepo.path,
+                "--global-stats-file", global.path,
+                "--complexity", "Simple",
+                "--scope-loc-estimate", "120",
+                "--candidates", "claude-opus-5-5,codex",
+            ])
+            let rec = try cmd.makeRecommendation().recommendation
+
+            XCTAssertTrue(rec.fallbackUsed, c.name)
+            XCTAssertEqual(rec.nDataPoints, c.repo.count, c.name)
+            XCTAssertFalse(rec.reasoning.contains("global mirror"), "\(c.name): \(rec.reasoning)")
+            XCTAssertFalse(rec.reasoning.contains("cold start"), "\(c.name): \(rec.reasoning)")
+            let codexStat = try XCTUnwrap(rec.candidates.first { $0.agent == "codex" }, c.name)
+            XCTAssertEqual(codexStat.n, c.repo.count, c.name)
+        }
+    }
+
+    /// `idd-diagnose` reads `recommend` with stdout and stderr together
+    /// (`2>&1`) and parses the result as JSON. A broken line in the stats
+    /// file must not add anything to that output.
+    func testRunOutputWithBrokenLineIsJSONOnly() async throws {
+        let perRepo = tmp.appendingPathComponent("repo.jsonl")
+        let store = JSONLStore(url: perRepo)
+        for i in 0..<5 {
+            try store.append(makeDecision(issueNumber: i, agent: "codex", outcome: .merged))
+        }
+        let handle = try FileHandle(forWritingTo: perRepo)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("{broken\n".utf8))
+        try handle.close()
+
+        var cmd = try IDDRoute.Recommend.parse([
+            "--stats-file", perRepo.path,
+            "--complexity", "Simple",
+            "--scope-loc-estimate", "120",
+            "--candidates", "codex",
+        ])
+
+        // Send both stdout and stderr to one file, like `2>&1`.
+        let outURL = tmp.appendingPathComponent("out.txt")
+        let fd = open(outURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        fflush(nil)  // every C output stream, stdout and stderr included
+        let savedOut = dup(1)
+        let savedErr = dup(2)
+        dup2(fd, 1)
+        dup2(fd, 2)
+        var thrown: Error?
+        do {
+            try await cmd.run()
+        } catch {
+            thrown = error
+        }
+        fflush(nil)
+        dup2(savedOut, 1)
+        dup2(savedErr, 2)
+        close(savedOut)
+        close(savedErr)
+        close(fd)
+
+        // Exit 0: no error, not even ExitCode(3), since codex is scored.
+        XCTAssertNil(thrown, "\(String(describing: thrown))")
+        let output = try Data(contentsOf: outURL)
+        let json = try XCTUnwrap(
+            try? JSONSerialization.jsonObject(with: output) as? [String: Any],
+            String(decoding: output, as: UTF8.self)
+        )
+        XCTAssertEqual(json["recommended"] as? String, "codex")
+        XCTAssertEqual(json["fallback_used"] as? Bool, false)
+    }
+
     private func makeDecision(issueNumber: Int, agent: String, outcome: Outcome) -> RoutingDecision {
         RoutingDecision(
             ts: Date(),

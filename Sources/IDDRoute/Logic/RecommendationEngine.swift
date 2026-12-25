@@ -11,7 +11,8 @@ import Foundation
 ///      at least one): score = merge_rate / (avg_rt × (1 + avg_blocking)),
 ///      where merge_rate counts finalized outcomes only (`in_review` has no
 ///      outcome yet, so it is neither a merge nor a failure)
-///   5. Pick best (ties: first in candidate order), compute
+///   5. Pick best (ties, scores within a relative 1e-9: first in candidate
+///      order), compute
 ///      confidence = best_score / sum_scores
 ///   6. If no candidate has a score, or every score is 0 (sum_scores <= 0, so
 ///      step 5 would divide by zero), fall back to static heuristic
@@ -99,9 +100,9 @@ public struct RecommendationEngine: Sendable {
             }
 
             // min_data_points counts finalized records only, the sample the
-            // merge rate is computed from; counting `in_review` records let
-            // 1 merged + 10 in_review pass as 11 data points with a 100%
-            // merge rate (#1).
+            // merge rate is computed from. Counted toward the threshold,
+            // `in_review` records would let 1 merged + 10 in_review pass as
+            // 11 data points with a 100% merge rate over the finalized one (#1).
             if finalized.count < minFinalized {
                 perAgent.append(AgentStats(
                     agent: candidate,
@@ -163,11 +164,20 @@ public struct RecommendationEngine: Sendable {
             let fallbackReason: String
             let prefix: String
             if !scores.isEmpty {
-                fallbackReason = "no merged outcome"
-                prefix = "No scored candidate has a merged outcome in this bucket, so every score is 0. "
-            } else if seenCount == 0 {
+                // A merged record can be present and still count for nothing
+                // once its weight has decayed to 0 (#1).
+                fallbackReason = "merge rate 0"
+                prefix = "Every scored candidate has a weighted merge rate of 0 in this bucket "
+                    + "(no merged outcome, or only merged outcomes whose weight has decayed to 0), "
+                    + "so every score is 0. "
+            } else if bucketed.isEmpty {
                 fallbackReason = "cold start"
                 prefix = ""
+            } else if seenCount == 0 {
+                // The bucket has records, only none of a candidate.
+                fallbackReason = "no records for these candidates"
+                prefix = "This bucket has \(bucketed.count) record\(bucketed.count == 1 ? "" : "s"), "
+                    + "none of them for a candidate. "
             } else {
                 // There are records, so this is not a cold start: say what
                 // they hold.
@@ -210,11 +220,18 @@ public struct RecommendationEngine: Sendable {
 
         // 6. Pick best. Ties go to the first candidate in input order
         // (`--candidates` says order matters for ties); `Dictionary` order
-        // changes from run to run (#1).
+        // changes from run to run (#1). Scores within a relative 1e-9 of each
+        // other are ties: weighted averages of equal values can differ in
+        // the last bit (round trips of 3 gave 3 or 1 ulp below 3 depending on
+        // the record ages), and a strict `>` let that bit decide.
         var top: (key: String, value: Double)?
         for candidate in candidates {
             guard let score = scores[candidate] else { continue }
-            if top == nil || score > top!.value {
+            if let current = top {
+                if score > current.value + Self.tieTolerance * max(score, current.value) {
+                    top = (candidate, score)
+                }
+            } else {
                 top = (candidate, score)
             }
         }
@@ -238,6 +255,9 @@ public struct RecommendationEngine: Sendable {
             reasoning: "\(best.key) has \(bestStats.n) prior similar-bucket decisions (\(bestFinalized) finalized) with \(Int((bestStats.mergeRate ?? 0) * 100))% merge rate over the finalized ones and \(String(format: "%.1f", bestStats.roundTrips ?? 0)) avg round trips, dominating score function (score=\(String(format: "%.3f", best.value)))."
         )
     }
+
+    /// Relative difference below which two scores count as a tie.
+    static let tieTolerance = 1e-9
 
     /// Strip patch-level version from agent ID for family rollup.
     /// E.g., `codex-gpt-5.5-xhigh` → `codex-gpt-5.x-xhigh`.

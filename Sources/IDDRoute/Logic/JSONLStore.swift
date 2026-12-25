@@ -3,8 +3,8 @@ import Foundation
 /// Append-only JSONL store for `RoutingDecision` records.
 ///
 /// Each record serializes to a single line; the file is opened for `append`
-/// on every write. Reads stream the file line-by-line so very large stats
-/// histories don't blow up memory.
+/// on every write. `loadAll()` reads the whole file into memory at once and
+/// then decodes it line by line.
 ///
 /// File layout: one JSON object per line. Empty lines are tolerated and
 /// skipped. Malformed lines are reported via `LoadResult.warnings` rather

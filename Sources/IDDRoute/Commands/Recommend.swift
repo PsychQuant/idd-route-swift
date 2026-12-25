@@ -50,18 +50,20 @@ extension IDDRoute {
         var globalStatsFile: String? = nil
 
         func validate() throws {
-            // A half-life of 0 made every weight `0.5 ^ (0 / 0)` = NaN, and a
-            // negative one made old records weigh more than new ones.
+            // With a half-life of 0 every weight was `0.5 ^ infinity` = 0, so
+            // the weighted averages divided 0 by 0 (NaN); a negative one made
+            // old records weigh more than new ones.
             guard decayHalfLifeDays >= 1 else {
                 throw ValidationError("--decay-half-life-days must be at least 1 (got \(decayHalfLifeDays)).")
             }
         }
 
         mutating func run() async throws {
-            let (rec, warnings) = try makeRecommendation()
-            for warning in warnings {
-                FileHandle.standardError.write(Data("warning: \(warning)\n".utf8))
-            }
+            // Lines that could not be read are skipped without a word, as in
+            // 0.3.0: callers such as `idd-diagnose` read stdout and stderr
+            // together (`2>&1`) and parse it as JSON, and a closed stderr
+            // must not stop the output (#1).
+            let rec = try makeRecommendation().recommendation
 
             let data = try RoutingDecision.jsonEncoder.encode(rec)
             // Pretty-print for human readability
@@ -81,7 +83,8 @@ extension IDDRoute {
 
         /// Reads the stats files and runs the engine: per-repo first, then the
         /// global mirror when the per-repo run fell back. Returns the result
-        /// and the warnings about lines that could not be read.
+        /// and the warnings about lines that could not be read (`run()` does
+        /// not print them).
         func makeRecommendation() throws -> (recommendation: Recommendation, warnings: [String]) {
             // Flatten comma-separated args
             let flatSignals = signals
@@ -147,10 +150,12 @@ extension IDDRoute {
                 )
             }
             // Both fell back, so the pick is the same static heuristic either
-            // way. Report the run that saw more records: throwing the global
-            // run away showed a per-repo "cold start, n: 0" even when the
-            // global mirror held records, only none of them finalized (#1).
-            guard global.nDataPoints > perRepo.nDataPoints else { return perRepo }
+            // way and only the reasoning differs. Keep the per-repo run when
+            // the repo has any record of a candidate; otherwise report the
+            // global run, which may hold records the repo does not (an empty
+            // per-repo file said "cold start" next to a global mirror full of
+            // `in_review` records, #1).
+            guard !perRepo.candidates.contains(where: { $0.n > 0 }) else { return perRepo }
             return Recommendation(
                 recommended: global.recommended,
                 confidence: global.confidence,
@@ -159,7 +164,7 @@ extension IDDRoute {
                 expected: nil,
                 candidates: global.candidates,
                 fallbackUsed: true,
-                reasoning: global.reasoning + " (records from global mirror)"
+                reasoning: global.reasoning + " (from global mirror)"
             )
         }
     }
