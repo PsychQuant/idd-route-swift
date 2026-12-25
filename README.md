@@ -6,10 +6,10 @@ Data-driven agent routing for [IDD methodology](https://github.com/PsychQuant/is
 
 Given a new GitHub issue diagnosed by `idd-diagnose`, recommends the best agent to delegate implementation to:
 
-- `codex-gpt-5.5-xhigh` — OpenAI Codex CLI with GPT-5.5 at xhigh reasoning effort
-- `claude-opus-4.7` — Anthropic Claude Opus 4.7 (deepest reasoning, slowest, priciest)
-- `claude-sonnet-4.6` — Anthropic Claude Sonnet 4.6 (best coding model, mid-tier)
-- `claude-haiku-4.5` — Anthropic Claude Haiku 4.5 (fast, cheap, 90% of Sonnet capability)
+- `codex-xhigh` — OpenAI Codex CLI at xhigh reasoning effort
+- `claude-<model>` — a Claude model, for example `claude-opus-5.5`; `claude` alone when the model is not known (`backfill`)
+
+The caller passes the candidates; the `issue-driven-dev` plugin takes them from the recorded agents.
 
 Recommendation is based on **observed track record** per `(agent, complexity, scope_class)` bucket with exponential decay (recent decisions weight more). Falls back to a static heuristic rubric when fewer than 5 data points exist for a bucket (cold start).
 
@@ -31,7 +31,7 @@ Python on macOS is fragmented (system / Homebrew / pyenv / venv version drift). 
 idd-route record \
   --stats-file <path>/.claude/.idd/routing-stats.jsonl \
   --issue 111 --issue-repo owner/repo \
-  --agent codex-gpt-5.5-xhigh --complexity Simple \
+  --agent codex-xhigh --complexity Simple \
   --scope-files 2 --scope-loc 279 \
   --signals explicit_acceptance,single_handler \
   --round-trips 1 \

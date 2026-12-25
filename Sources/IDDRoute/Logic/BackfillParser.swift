@@ -66,14 +66,18 @@ public enum BackfillParser {
         return ParsedVerify(blocking: blocking, medium: medium, low: low, followupsSpawned: followups)
     }
 
+    /// The agent of a round whose branch does not name codex. A branch name does
+    /// not say which Claude model did the work, so no model is named.
+    public static let unknownClaudeAgent = "claude"
+
     /// Infer agent from PR head branch name. Convention from PsychQuant:
-    ///   codex/* → codex-gpt-5.5-xhigh
-    ///   any other → claude-opus-4.7 (default Claude)
+    ///   codex/* → codex-xhigh
+    ///   any other, or no branch → `unknownClaudeAgent`
     public static func inferAgent(branchName: String?) -> String {
-        guard let branch = branchName else { return "claude-opus-4.7" }
+        guard let branch = branchName else { return unknownClaudeAgent }
         if branch.hasPrefix("codex/") || branch.contains("codex-") {
-            return "codex-gpt-5.5-xhigh"
+            return "codex-xhigh"
         }
-        return "claude-opus-4.7"
+        return unknownClaudeAgent
     }
 }
