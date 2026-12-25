@@ -66,6 +66,41 @@ final class JSONLStoreTests: XCTestCase {
         XCTAssertEqual(result.warnings.count, 0)
     }
 
+    /// A line that is not valid UTF-8 made the whole file unreadable, so
+    /// `recommend` and `stats` exited 1. It is one malformed line: a warning.
+    func testNonUTF8LineProducesWarningButDoesntCrash() throws {
+        try store.append(makeDecision(issueNumber: 1, agent: "test"))
+        let handle = try FileHandle(forWritingTo: store.url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data([0x7B, 0xFF, 0xFE, 0x7D, 0x0A]))  // "{", invalid bytes, "}"
+        try handle.close()
+        try store.append(makeDecision(issueNumber: 2, agent: "test"))
+
+        let result = try store.loadAll()
+        XCTAssertEqual(result.decisions.map(\.issueNumber), [1, 2])
+        XCTAssertEqual(result.warnings.count, 1)
+        XCTAssertTrue(result.warnings.first?.hasPrefix("line 2:") ?? false, "\(result.warnings)")
+    }
+
+    /// With CRLF line ends, `"\r\n"` is one `Character`, so splitting the
+    /// text on `"\n"` saw the whole file as a single line and lost every record.
+    func testCRLFLineEndsAreRead() throws {
+        let lines = try [1, 2, 3].map { n -> Data in
+            try RoutingDecision.jsonEncoder.encode(makeDecision(issueNumber: n, agent: "test"))
+        }
+        var data = Data()
+        for line in lines {
+            data.append(line)
+            data.append(contentsOf: [0x0D, 0x0A])
+        }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        try data.write(to: store.url)
+
+        let result = try store.loadAll()
+        XCTAssertEqual(result.decisions.map(\.issueNumber), [1, 2, 3])
+        XCTAssertEqual(result.warnings.count, 0)
+    }
+
     private func makeDecision(issueNumber: Int, agent: String) -> RoutingDecision {
         RoutingDecision(
             ts: Date(timeIntervalSince1970: 1_700_000_000),
