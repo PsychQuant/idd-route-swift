@@ -151,11 +151,13 @@ extension IDDRoute {
             }
             // Both fell back, so the pick is the same static heuristic either
             // way and only the reasoning differs. Keep the per-repo run when
-            // the repo has any record of a candidate; otherwise report the
-            // global run, which may hold records the repo does not (an empty
-            // per-repo file said "cold start" next to a global mirror full of
-            // `in_review` records, #1).
-            guard !perRepo.candidates.contains(where: { $0.n > 0 }) else { return perRepo }
+            // the repo has any record of a candidate, or when the global run
+            // found no record in this bucket (a missing or empty mirror has
+            // nothing to add); otherwise report the global run, which holds
+            // records the repo does not (an empty per-repo file said "cold
+            // start" next to a global mirror full of `in_review` records, #1).
+            let repoHasCandidateRecords = perRepo.candidates.contains { $0.n > 0 }
+            guard !repoHasCandidateRecords, global.nDataPoints > 0 else { return perRepo }
             return Recommendation(
                 recommended: global.recommended,
                 confidence: global.confidence,

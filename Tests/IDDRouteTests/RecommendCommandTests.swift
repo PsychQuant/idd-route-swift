@@ -171,6 +171,46 @@ final class RecommendCommandTests: XCTestCase {
         }
     }
 
+    /// A global mirror that is missing, or present but empty, has nothing to
+    /// add, so the per-repo result stays. It was replaced by a "cold start"
+    /// with `n: 0` marked "(from global mirror)", even when the repo's bucket
+    /// had records (here of `claude`, the agent `backfill` writes, which is
+    /// not a candidate).
+    func testGlobalMirrorWithoutRecordsKeepsTheRepoResult() throws {
+        let emptyMirror = tmp.appendingPathComponent("empty.jsonl")
+        try Data().write(to: emptyMirror)
+        let mirrors = [
+            ("missing mirror", tmp.appendingPathComponent("missing.jsonl")),
+            ("empty mirror", emptyMirror),
+        ]
+
+        for (mirrorName, global) in mirrors {
+            for repoCount in [12, 0] {
+                let name = "\(mirrorName), \(repoCount) repo records"
+                let perRepo = tmp.appendingPathComponent("repo-\(UUID().uuidString).jsonl")
+                for i in 0..<repoCount {
+                    try JSONLStore(url: perRepo).append(makeDecision(issueNumber: i, agent: "claude", outcome: .merged))
+                }
+
+                let cmd = try IDDRoute.Recommend.parse([
+                    "--stats-file", perRepo.path,
+                    "--global-stats-file", global.path,
+                    "--complexity", "Simple",
+                    "--scope-loc-estimate", "120",
+                    "--candidates", "claude-opus-5-5,codex",
+                ])
+                let rec = try cmd.makeRecommendation().recommendation
+
+                XCTAssertTrue(rec.fallbackUsed, name)
+                XCTAssertEqual(rec.dataSource, .staticHeuristic, name)
+                XCTAssertEqual(rec.nDataPoints, repoCount, name)
+                XCTAssertFalse(rec.reasoning.contains("global mirror"), "\(name): \(rec.reasoning)")
+                // Only a repo without records in the bucket is a cold start.
+                XCTAssertEqual(rec.reasoning.contains("cold start"), repoCount == 0, "\(name): \(rec.reasoning)")
+            }
+        }
+    }
+
     /// `idd-diagnose` reads `recommend` with stdout and stderr together
     /// (`2>&1`) and parses the result as JSON. A broken line in the stats
     /// file must not add anything to that output.
